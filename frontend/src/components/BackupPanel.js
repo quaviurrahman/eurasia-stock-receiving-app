@@ -1,30 +1,71 @@
 import { useRef, useState } from "react";
+import JSZip from "jszip";
 import { api } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Progress } from "@/components/ui/progress";
 import { toast } from "sonner";
 import { DatabaseBackup, Download, Upload } from "lucide-react";
 
+const saveBlob = (blob, name) => {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+};
+
+const buildBackup = async (onProgress) => {
+  const { data: manifest } = await api.get("/admin/backup/manifest");
+  const names = Object.keys(manifest.collections);
+  const total = names.length + manifest.files.length;
+  let done = 0;
+  const tick = (label) => onProgress({ done: ++done, total, label });
+  const zip = new JSZip();
+  for (const name of names) {
+    const { data } = await api.get(`/admin/backup/collection/${name}`, { responseType: "text", transformResponse: (r) => r });
+    zip.file(`db/${name}.json`, data);
+    tick(`Records: ${name}`);
+  }
+  const missing = [];
+  const queue = [...manifest.files];
+  const worker = async () => {
+    while (queue.length) {
+      const path = queue.shift();
+      try {
+        const { data } = await api.get(`/files/${path}`, { responseType: "arraybuffer" });
+        zip.file(`files/${path}`, data);
+      } catch {
+        missing.push(path);
+      }
+      tick("Photos & signatures");
+    }
+  };
+  await Promise.all([1, 2, 3, 4].map(worker));
+  zip.file("manifest.json", JSON.stringify({ createdAt: new Date().toISOString(), collections: names, missingFiles: missing }));
+  onProgress({ done, total, label: "Compressing…" });
+  return { blob: await zip.generateAsync({ type: "blob", compression: "DEFLATE" }), missing };
+};
+
 export const BackupPanel = () => {
   const [busy, setBusy] = useState("");
+  const [progress, setProgress] = useState(null);
   const fileRef = useRef(null);
 
   const download = async () => {
     setBusy("backup");
     try {
-      const res = await api.get("/admin/backup", { responseType: "blob", timeout: 0 });
-      const name = (res.headers["content-disposition"] || "").match(/filename="?([^"]+)"?/)?.[1] || "eurasia-backup.zip";
-      const url = URL.createObjectURL(res.data);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = name;
-      a.click();
-      URL.revokeObjectURL(url);
-      toast.success("Backup downloaded");
-    } catch {
-      toast.error("Backup failed");
+      const { blob, missing } = await buildBackup(setProgress);
+      const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "");
+      saveBlob(blob, `eurasia-backup-${stamp}.zip`);
+      if (missing.length) toast.warning(`Backup downloaded, but ${missing.length} file(s) could not be read`);
+      else toast.success("Backup downloaded");
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Backup failed");
     } finally {
       setBusy("");
+      setProgress(null);
     }
   };
 
@@ -70,6 +111,14 @@ export const BackupPanel = () => {
           <Upload size={16} className="mr-2" /> {busy === "restore" ? "Restoring…" : "Restore from backup"}
         </Button>
       </div>
+      {progress && (
+        <div className="mt-4" data-testid="backup-progress">
+          <Progress value={(progress.done / progress.total) * 100} className="h-2 rounded-sm" />
+          <p className="text-xs text-muted-foreground mt-1 tnum">
+            {progress.label} · {progress.done}/{progress.total}
+          </p>
+        </div>
+      )}
     </Card>
   );
 };

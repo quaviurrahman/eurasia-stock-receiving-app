@@ -13,7 +13,6 @@ import re
 import io
 import json
 import zipfile
-import tempfile
 import mimetypes
 from datetime import datetime, timezone, timedelta
 
@@ -21,7 +20,6 @@ import jwt
 import bcrypt
 import requests
 from fastapi import FastAPI, APIRouter, HTTPException, Depends, Request, Response, Header, UploadFile, File
-from fastapi.responses import FileResponse
 from bson import json_util
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.cors import CORSMiddleware
@@ -1856,32 +1854,20 @@ def _file_paths(receivals: list) -> set:
     return paths
 
 
-@api_router.get("/admin/backup")
-async def full_backup(includeFiles: bool = True, current=Depends(require_admin)):
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".zip")
-    tmp.close()
+@api_router.get("/admin/backup/manifest")
+async def backup_manifest(current=Depends(require_admin)):
     names = await db.list_collection_names()
-    missing = []
-    with zipfile.ZipFile(tmp.name, "w", zipfile.ZIP_DEFLATED) as z:
-        receivals = []
-        for name in names:
-            docs = await db[name].find({}).to_list(None)
-            if name == "receivals":
-                receivals = docs
-            z.writestr(f"db/{name}.json", json_util.dumps(docs))
-        if includeFiles:
-            for path in sorted(_file_paths(receivals)):
-                try:
-                    data, _ = get_object(path)
-                    z.writestr(f"files/{path}", data)
-                except Exception:
-                    missing.append(path)
-        z.writestr(
-            "manifest.json",
-            json.dumps({"createdAt": datetime.now(timezone.utc).isoformat(), "collections": names, "missingFiles": missing}),
-        )
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M")
-    return FileResponse(tmp.name, media_type="application/zip", filename=f"eurasia-backup-{stamp}.zip")
+    receivals = await db.receivals.find({}, {"_id": 0, "images": 1, "signatures": 1}).to_list(None)
+    counts = {n: await db[n].estimated_document_count() for n in names}
+    return {"collections": counts, "files": sorted(_file_paths(receivals))}
+
+
+@api_router.get("/admin/backup/collection/{name}")
+async def backup_collection(name: str, current=Depends(require_admin)):
+    if name not in await db.list_collection_names():
+        raise HTTPException(status_code=404, detail="Unknown collection")
+    docs = await db[name].find({}).to_list(None)
+    return Response(content=json_util.dumps(docs), media_type="application/json")
 
 
 @api_router.post("/admin/restore")

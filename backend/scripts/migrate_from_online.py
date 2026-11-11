@@ -6,8 +6,7 @@ Usage (inside the backend container):
 import argparse
 import os
 import sys
-import tempfile
-import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
@@ -26,48 +25,54 @@ def main():
     ap.add_argument("--no-files", action="store_true", help="Skip photos/signatures")
     args = ap.parse_args()
 
-    base = args.source.rstrip("/")
+    base = args.source.rstrip("/") + "/api"
     print(f"Signing in to {base} ...")
-    r = requests.post(f"{base}/api/auth/login", json={"email": args.email, "password": args.password}, timeout=60)
+    r = requests.post(f"{base}/auth/login", json={"email": args.email, "password": args.password}, timeout=60)
     if r.status_code != 200:
         sys.exit(f"Login failed ({r.status_code}): {r.text[:200]}")
-    token = r.json()["access_token"]
+    session = requests.Session()
+    session.headers["Authorization"] = f"Bearer {r.json()['access_token']}"
 
-    print("Downloading full export (this can take a few minutes) ...")
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".zip")
-    with requests.get(
-        f"{base}/api/admin/backup",
-        params={"includeFiles": str(not args.no_files).lower()},
-        headers={"Authorization": f"Bearer {token}"},
-        stream=True,
-        timeout=900,
-    ) as resp:
-        if resp.status_code != 200:
-            sys.exit(f"Export failed ({resp.status_code}). Is the online app published with the latest code?")
-        for chunk in resp.iter_content(1024 * 1024):
-            tmp.write(chunk)
-    tmp.close()
+    m = session.get(f"{base}/admin/backup/manifest", timeout=120)
+    if m.status_code != 200:
+        sys.exit(f"Export failed ({m.status_code}). Is the online app published with the latest code?")
+    manifest = m.json()
+
+    # Download everything first so a network failure leaves the local data untouched.
+    collections = {}
+    for name in manifest["collections"]:
+        resp = session.get(f"{base}/admin/backup/collection/{name}", timeout=300)
+        resp.raise_for_status()
+        collections[name] = json_util.loads(resp.text)
+        print(f"  downloaded {name}: {len(collections[name])}")
+
+    store = LocalStore(os.environ["LOCAL_STORAGE_DIR"])
+    missing = []
+
+    def fetch(path):
+        try:
+            resp = session.get(f"{base}/files/{path}", timeout=120)
+            resp.raise_for_status()
+            store.put(path, resp.content)
+            return True
+        except Exception:
+            missing.append(path)
+            return False
+
+    files = 0
+    if not args.no_files and manifest["files"]:
+        print(f"  downloading {len(manifest['files'])} photos/signatures ...")
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            files = sum(pool.map(fetch, manifest["files"]))
 
     db = MongoClient(os.environ["MONGO_URL"])[os.environ["DB_NAME"]]
-    store = LocalStore(os.environ["LOCAL_STORAGE_DIR"])
-    files = 0
-    with zipfile.ZipFile(tmp.name) as z:
-        for n in z.namelist():
-            if n.startswith("db/") and n.endswith(".json"):
-                name = n[3:-5]
-                docs = json_util.loads(z.read(n))
-                db[name].delete_many({})
-                if docs:
-                    db[name].insert_many(docs)
-                print(f"  {name}: {len(docs)}")
-            elif n.startswith("files/") and not n.endswith("/"):
-                store.put(n[6:], z.read(n))
-                files += 1
-        manifest = json_util.loads(z.read("manifest.json"))
-    os.unlink(tmp.name)
-    print(f"  files: {files}")
-    if manifest.get("missingFiles"):
-        print(f"  WARNING: {len(manifest['missingFiles'])} file(s) could not be read on the online side")
+    for name, docs in collections.items():
+        db[name].delete_many({})
+        if docs:
+            db[name].insert_many(docs)
+    print(f"  restored {sum(len(d) for d in collections.values())} records, {files} files")
+    if missing:
+        print(f"  WARNING: {len(missing)} file(s) could not be downloaded")
     print("Done. Restart the backend, then sign in with your ONLINE admin account.")
 
 
