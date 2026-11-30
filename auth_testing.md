@@ -1,19 +1,5 @@
-# Auth Testing (JWT Bearer)
-
-Admin login returns a JWT in `access_token` (no cookies). Frontend stores it in
-localStorage and sends `Authorization: Bearer <token>`.
-
-## Curl
-```
-API=https://eurasia-orders-app.preview.emergentagent.com
-# login
-TOKEN=$(curl -s -X POST "$API/api/auth/login" -H "Content-Type: application/json" \
-  -d '{"email":"admin@eurasia.com","password":"admin123"}' | python3 -c "import sys,json;print(json.load(sys.stdin)['access_token'])")
-# me
-curl -s "$API/api/auth/me" -H "Authorization: Bearer $TOKEN"
-# verify staff pin
-curl -s -X POST "$API/api/verify-pin" -H "Content-Type: application/json" -d '{"pin":"1234"}'
-```
-
-Admin: admin@eurasia.com / admin123
-Staff PIN: 1234
+# Auth testing
+Custom JWT auth. Admin login: POST /api/auth/login {email,password} -> access_token (Bearer). Staff login: POST /api/auth/staff-login {pin}.
+Credentials: /app/memory/test_credentials.md (admin@eurasia.com / admin123, staff PIN 1234).
+Admin-only: /api/admin-users*, /api/staff* (staff token gets 403).
+Never modify the seeded admin's password or PIN 1234; use throwaway accounts and remove them after.

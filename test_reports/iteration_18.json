@@ -1,0 +1,22 @@
+{
+  "summary": "Frontend E2E (Playwright, 1920x1080) of Admin > Users and Staff PINs management. All requested flows pass: Users tab lists admin@eurasia.com with '(you)'; Add admin works with readable errors for short password ('String should have at least 8 characters') and duplicate email ('An account with that email already exists'); Edit prefills and updates name/email (duplicate email on edit is also rejected); Reset password mismatch shows 'Passwords do not match', short password is rejected, success toast shows; the QA admin's old password fails and the new one works, and that admin can open Admin > Users (sees '(you)'). No delete button for admin users. Staff: PIN '12'/'abc' -> 'PIN must be 4 to 8 digits', '1234' -> 'That PIN is already used by another staff member', 864209 added; PINs only shown as ••••; Edit name works; Reset PIN mismatch -> 'PINs do not match', duplicate PIN rejected, 864210 succeeds with toast; staff login with 864209 fails and with 864210 works; staff PIN 1234 gets 403 on /api/admin-users and /settings redirects to /, with no Users tab. Suppliers/Locations/Statuses/Archive/Backup tabs all render.",
+  "backend_issues": {"critical": [], "minor": [
+    {"endpoint": "POST /api/staff/{id}/pin", "issue": "An invalid PIN (e.g. '12') returns the Pydantic pattern error, so the Reset PIN dialog shows the raw text \"String should match pattern '^\\d{4,8}$'\". The add-staff path says 'PIN must be 4 to 8 digits'. Use the same message here (validate manually with re.fullmatch like add_staff, or check on the frontend). The PIN is also not trimmed on the backend for reset."}
+  ]},
+  "frontend_issues": {"ui_bugs": [], "integration_issues": [], "design_issues": []},
+  "test_report_links": [],
+  "action_items": [
+    "Make the reset-PIN validation error readable ('PIN must be 4 to 8 digits') instead of showing the regex pattern"
+  ],
+  "critical_code_review_comments": [
+    "Existing JWTs stay valid after an admin's password reset or email change (no token versioning). Acceptable for an MVP, but a password reset does not log out existing sessions.",
+    "Auth playbook checks: bcrypt hashes start with $2b$ (OK). seed_admin only inserts when missing (OK). The token is a Bearer token in localStorage, not an httpOnly cookie. There is no brute-force lockout on /auth/login or /auth/staff-login; this matters more for 4-digit staff PINs.",
+    "SettingsPage CrudList still has unused extraField/pin logic now that StaffPanel exists (dead code)."
+  ],
+  "updated_files": [],
+  "success_rate": {"backend": "N/A (frontend only)", "frontend": "100% of requested flows (1 minor message-readability issue)"},
+  "seed_data_creation": "Created the QA admin qa.ui@test.com (renamed to qa.ui2@test.com) and deleted it in MongoDB by email. Created staff 'TEST_QA Staff' (id 65df4538-...) and deleted it via the UI (staff-delete). admin@eurasia.com/admin123 and Warehouse Staff PIN 1234 were not changed.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Users tab: users-panel, users-add/edit/password dialogs (FormDialog testid pattern {prefix}-{field}-input, {prefix}-submit-btn, {prefix}-error). Staff: staff-panel, staff-edit/pin dialogs. Staff login on /login: tab-staff-login, staff-pin, staff-login-submit. The staff list loads asynchronously, so wait for the item selector before acting."
+}
