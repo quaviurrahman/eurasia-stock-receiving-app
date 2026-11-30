@@ -24,7 +24,7 @@ from bson import json_util
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field
 from typing import List, Optional
 
 # ---------------------------------------------------------------------------
@@ -264,6 +264,29 @@ class PinInput(BaseModel):
     pin: str
 
 
+class StaffUpdate(BaseModel):
+    name: str = Field(min_length=1)
+
+
+class PinReset(BaseModel):
+    pin: str = Field(pattern=r"^\d{4,8}$")
+
+
+class AdminUserInput(BaseModel):
+    name: str = Field(min_length=1)
+    email: EmailStr
+    password: str = Field(min_length=8)
+
+
+class AdminUserUpdate(BaseModel):
+    name: str = Field(min_length=1)
+    email: EmailStr
+
+
+class PasswordReset(BaseModel):
+    password: str = Field(min_length=8)
+
+
 class ReceivalItem(BaseModel):
     description: str = ""
     qty: Optional[float] = None
@@ -475,7 +498,11 @@ async def list_staff(current=Depends(require_admin)):
 
 @api_router.post("/staff")
 async def add_staff(data: StaffInput, current=Depends(require_admin)):
-    doc = {"id": str(uuid.uuid4()), "name": data.name, "pin": data.pin}
+    pin = data.pin.strip()
+    if not re.fullmatch(r"\d{4,8}", pin):
+        raise HTTPException(status_code=400, detail="PIN must be 4 to 8 digits")
+    await _ensure_pin_free(pin)
+    doc = {"id": str(uuid.uuid4()), "name": data.name.strip(), "pin": pin}
     await db.staff.insert_one(doc)
     return {"id": doc["id"], "name": doc["name"]}
 
@@ -483,6 +510,86 @@ async def add_staff(data: StaffInput, current=Depends(require_admin)):
 @api_router.delete("/staff/{staff_id}")
 async def delete_staff(staff_id: str, current=Depends(require_admin)):
     await db.staff.delete_one({"id": staff_id})
+    return {"ok": True}
+
+
+async def _ensure_pin_free(pin: str, staff_id: str = None):
+    clash = await db.staff.find_one({"pin": pin, "id": {"$ne": staff_id}}, {"_id": 0, "id": 1})
+    if clash:
+        raise HTTPException(status_code=400, detail="That PIN is already used by another staff member")
+
+
+async def _staff_or_404(staff_id: str):
+    if not await db.staff.find_one({"id": staff_id}, {"_id": 0, "id": 1}):
+        raise HTTPException(status_code=404, detail="Staff member not found")
+
+
+@api_router.patch("/staff/{staff_id}")
+async def update_staff(staff_id: str, data: StaffUpdate, current=Depends(require_admin)):
+    await _staff_or_404(staff_id)
+    await db.staff.update_one({"id": staff_id}, {"$set": {"name": data.name.strip()}})
+    return {"id": staff_id, "name": data.name.strip()}
+
+
+@api_router.post("/staff/{staff_id}/pin")
+async def reset_staff_pin(staff_id: str, data: PinReset, current=Depends(require_admin)):
+    await _staff_or_404(staff_id)
+    await _ensure_pin_free(data.pin, staff_id)
+    await db.staff.update_one({"id": staff_id}, {"$set": {"pin": data.pin}})
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Admin users
+# ---------------------------------------------------------------------------
+USER_PUBLIC = {"_id": 0, "password_hash": 0}
+
+
+async def _ensure_email_free(email: str, user_id: str = None):
+    if await db.users.find_one({"email": email, "id": {"$ne": user_id}}, {"_id": 0, "id": 1}):
+        raise HTTPException(status_code=400, detail="An account with that email already exists")
+
+
+async def _user_or_404(user_id: str):
+    if not await db.users.find_one({"id": user_id}, {"_id": 0, "id": 1}):
+        raise HTTPException(status_code=404, detail="User not found")
+
+
+@api_router.get("/admin-users")
+async def list_admin_users(current=Depends(require_admin)):
+    return await db.users.find({}, USER_PUBLIC).sort("created_at", 1).to_list(1000)
+
+
+@api_router.post("/admin-users")
+async def create_admin_user(data: AdminUserInput, current=Depends(require_admin)):
+    email = data.email.strip().lower()
+    await _ensure_email_free(email)
+    doc = {
+        "id": str(uuid.uuid4()),
+        "email": email,
+        "password_hash": hash_password(data.password),
+        "name": data.name.strip(),
+        "role": "admin",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "created_by": current["id"],
+    }
+    await db.users.insert_one(doc)
+    return await db.users.find_one({"id": doc["id"]}, USER_PUBLIC)
+
+
+@api_router.patch("/admin-users/{user_id}")
+async def update_admin_user(user_id: str, data: AdminUserUpdate, current=Depends(require_admin)):
+    await _user_or_404(user_id)
+    email = data.email.strip().lower()
+    await _ensure_email_free(email, user_id)
+    await db.users.update_one({"id": user_id}, {"$set": {"name": data.name.strip(), "email": email}})
+    return await db.users.find_one({"id": user_id}, USER_PUBLIC)
+
+
+@api_router.post("/admin-users/{user_id}/password")
+async def reset_admin_password(user_id: str, data: PasswordReset, current=Depends(require_admin)):
+    await _user_or_404(user_id)
+    await db.users.update_one({"id": user_id}, {"$set": {"password_hash": hash_password(data.password)}})
     return {"ok": True}
 
 
@@ -1922,8 +2029,6 @@ async def startup():
             "created_at": datetime.now(timezone.utc).isoformat(),
         })
         logger.info("Seeded admin user")
-    elif not verify_password(ADMIN_PASSWORD, existing["password_hash"]):
-        await db.users.update_one({"email": ADMIN_EMAIL.lower()}, {"$set": {"password_hash": hash_password(ADMIN_PASSWORD)}})
 
     # Seed sample suppliers, statuses, staff on first run
     if await db.suppliers.count_documents({}) == 0:
